@@ -1,0 +1,53 @@
+/* Kandinsky SR Extension Styles for SD WebUI Forge / Forge Neo */
+
+.ksr-top-row {
+    align-items: center !important;
+    justify-content: space-between !important;
+    margin-bottom: 4px !important;
+}
+
+.ksr-header-title h3,
+.ksr-header-title h2 {
+    margin: 0 !important;
+}
+
+.ksr-lang-radio {
+    border: none !important;
+    background: transparent !important;
+    padding: 0 !important;
+    box-shadow: none !important;
+}
+
+.ksr-lang-radio .wrap {
+    justify-content: flex-end !important;
+    gap: 6px !important;
+}
+
+/* Subtle 'by Cj' author watermark (matching Size-n-Side) */
+.ksr-author-wrap,
+.ksr-author-wrap > div,
+.ksr-author-wrap .prose {
+    padding: 0 !important;
+    margin: 0 !important;
+    min-height: 0 !important;
+    background: transparent !important;
+    border: none !important;
+    box-shadow: none !important;
+}
+
+.ksr-author-wrap {
+    margin-top: -2px !important;
+}
+
+.ksr-author-tag {
+    text-align: right !important;
+    font-size: 10px !important;
+    font-weight: 500 !important;
+    letter-spacing: 0.3px !important;
+    color: var(--body-text-color, #cbd5e1) !important;
+    opacity: 0.18 !important;
+    line-height: 1.1 !important;
+    padding: 0 2px !important;
+    user-select: none !important;
+    pointer-events: none !important;
+}
