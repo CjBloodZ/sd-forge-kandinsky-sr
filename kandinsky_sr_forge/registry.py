@@ -29,6 +29,50 @@ def _models_root() -> str:
     return os.path.abspath(os.path.join(_extension_root(), "..", "..", "models"))
 
 
+def _get_cmd_opts():
+    try:
+        from modules import shared
+
+        return getattr(shared, "cmd_opts", None)
+    except Exception:
+        return None
+
+
+def _iter_opt_paths(cmd_opts, *attr_names: str) -> list[str]:
+    """Extracts string/Path directories from single or list CLI options in shared.cmd_opts."""
+    if cmd_opts is None:
+        return []
+    out: list[str] = []
+    for attr in attr_names:
+        val = getattr(cmd_opts, attr, None)
+        if not val:
+            continue
+        if isinstance(val, (list, tuple, set)):
+            items = val
+        else:
+            items = [val]
+        for item in items:
+            if not item:
+                continue
+            path_str = os.fspath(item).strip()
+            if path_str and os.path.isdir(path_str):
+                out.append(os.path.abspath(path_str))
+    return out
+
+
+def _append_unique_root(roots: list[tuple[str, str]], seen_dirs: set[str], tag: str, directory: str) -> None:
+    if not directory or not os.path.isdir(directory):
+        return
+    try:
+        key = os.path.normcase(os.path.realpath(directory))
+    except OSError:
+        key = os.path.normcase(os.path.abspath(directory))
+    if key in seen_dirs:
+        return
+    seen_dirs.add(key)
+    roots.append((tag, os.path.abspath(directory)))
+
+
 def get_primary_kandinsky_dir() -> str:
     root = _models_root()
     for name in ("kandinskysr", "kandinsky-sr", "KandinskySR"):
@@ -61,18 +105,51 @@ def _format_label(full_path: str, base_dirs: list[tuple[str, str]]) -> str:
     return os.path.basename(norm)
 
 
+def _extra_kandinsky_roots_from_cmd_opts(cmd_opts) -> list[str]:
+    """Finds kandinskysr / kandinsky-sr folders inside --data-dir or --forge-ref-*-home."""
+    found: list[str] = []
+    for base in _iter_opt_paths(cmd_opts, "data_dir", "forge_ref_comfy_home", "forge_ref_a1111_home"):
+        for sub in (
+            os.path.join(base, "models", "kandinskysr"),
+            os.path.join(base, "models", "kandinsky-sr"),
+            os.path.join(base, "models", "KandinskySR"),
+            os.path.join(base, "kandinskysr"),
+            os.path.join(base, "kandinsky-sr"),
+        ):
+            if os.path.isdir(sub):
+                found.append(sub)
+    return found
+
+
 def scan_image_sr_models() -> dict[str, str]:
-    """Returns {display_label: absolute_path} for Kandinsky ImageSR 2.0 transformer checkpoints."""
+    """Returns {display_label: absolute_path} for Kandinsky ImageSR 2.0 checkpoints."""
     root = _models_root()
     k_dir = get_primary_kandinsky_dir()
     ext_models = os.path.join(_extension_root(), "models")
+    cmd_opts = _get_cmd_opts()
 
-    search_roots: list[tuple[str, str]] = [
-        ("", k_dir),
-        ("diffusion_models", os.path.join(root, "diffusion_models")),
-        ("Stable-diffusion", os.path.join(root, "Stable-diffusion")),
-        ("ext", ext_models),
-    ]
+    search_roots: list[tuple[str, str]] = []
+    seen_dirs: set[str] = set()
+
+    # 1. Primary models/kandinskysr/ folder
+    _append_unique_root(search_roots, seen_dirs, "", k_dir)
+
+    # 2. kandinskysr folders inside --data-dir / --forge-ref-comfy-home / --forge-ref-a1111-home
+    for extra_k in _extra_kandinsky_roots_from_cmd_opts(cmd_opts):
+        _append_unique_root(search_roots, seen_dirs, "", extra_k)
+
+    # 3. Standard Forge model folders
+    _append_unique_root(search_roots, seen_dirs, "diffusion_models", os.path.join(root, "diffusion_models"))
+    _append_unique_root(search_roots, seen_dirs, "unet", os.path.join(root, "unet"))
+    _append_unique_root(search_roots, seen_dirs, "Stable-diffusion", os.path.join(root, "Stable-diffusion"))
+
+    # 4. Custom CLI paths from webui-user.bat (--ckpt-dir, --ckpt-dirs, --forge-ref-comfy-home, --forge-ref-comfy-yaml, etc.)
+    for cli_dir in _iter_opt_paths(cmd_opts, "ckpt_dir", "ckpt_dirs"):
+        tag = os.path.basename(cli_dir.rstrip("\\/")) or "ckpt"
+        _append_unique_root(search_roots, seen_dirs, tag, cli_dir)
+
+    # 5. Extension-local models fallback
+    _append_unique_root(search_roots, seen_dirs, "ext", ext_models)
 
     primary_matches: dict[str, str] = {}
     fallback_matches: dict[str, str] = {}
@@ -80,7 +157,10 @@ def scan_image_sr_models() -> dict[str, str]:
 
     for tag, folder in search_roots:
         for path in _scan_dir(folder):
-            norm = os.path.normcase(os.path.abspath(path))
+            try:
+                norm = os.path.normcase(os.path.realpath(path))
+            except OSError:
+                norm = os.path.normcase(os.path.abspath(path))
             if norm in seen_paths:
                 continue
             seen_paths.add(norm)
@@ -108,13 +188,27 @@ def scan_image_vae_models() -> dict[str, str]:
     root = _models_root()
     k_dir = get_primary_kandinsky_dir()
     ext_models = os.path.join(_extension_root(), "models")
+    cmd_opts = _get_cmd_opts()
 
-    search_roots: list[tuple[str, str]] = [
-        ("", k_dir),
-        ("VAE", os.path.join(root, "VAE")),
-        ("vae", os.path.join(root, "vae")),
-        ("ext", ext_models),
-    ]
+    search_roots: list[tuple[str, str]] = []
+    seen_dirs: set[str] = set()
+
+    # 1. Primary models/kandinskysr/ folder & referenced kandinskysr folders
+    _append_unique_root(search_roots, seen_dirs, "", k_dir)
+    for extra_k in _extra_kandinsky_roots_from_cmd_opts(cmd_opts):
+        _append_unique_root(search_roots, seen_dirs, "", extra_k)
+
+    # 2. Standard Forge VAE folders
+    _append_unique_root(search_roots, seen_dirs, "VAE", os.path.join(root, "VAE"))
+    _append_unique_root(search_roots, seen_dirs, "vae", os.path.join(root, "vae"))
+
+    # 3. Custom CLI VAE paths from webui-user.bat (--vae-dir, --vae-dirs, --forge-ref-comfy-home, --forge-ref-comfy-yaml, etc.)
+    for cli_dir in _iter_opt_paths(cmd_opts, "vae_dir", "vae_dirs"):
+        tag = os.path.basename(cli_dir.rstrip("\\/")) or "VAE"
+        _append_unique_root(search_roots, seen_dirs, tag, cli_dir)
+
+    # 4. Extension-local models fallback
+    _append_unique_root(search_roots, seen_dirs, "ext", ext_models)
 
     preferred: dict[str, str] = {}
     other_vaes: dict[str, str] = {}
@@ -122,7 +216,10 @@ def scan_image_vae_models() -> dict[str, str]:
 
     for tag, folder in search_roots:
         for path in _scan_dir(folder):
-            norm = os.path.normcase(os.path.abspath(path))
+            try:
+                norm = os.path.normcase(os.path.realpath(path))
+            except OSError:
+                norm = os.path.normcase(os.path.abspath(path))
             if norm in seen_paths:
                 continue
             seen_paths.add(norm)
@@ -134,7 +231,7 @@ def scan_image_vae_models() -> dict[str, str]:
             label = _format_label(path, search_roots)
             if low in ("ae.safetensors", "ae.sft") or "flux" in low or (tag == "" and ("ae" in low or "vae" in low)):
                 preferred[label] = path
-            elif tag in ("", "VAE", "vae"):
+            else:
                 other_vaes[label] = path
 
     result = dict(preferred)
