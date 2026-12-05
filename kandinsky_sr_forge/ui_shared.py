@@ -29,6 +29,8 @@ from .registry import (
 
 
 def resolve_scale_factor(preset: str, custom_val: float) -> float:
+    if preset == "1x":
+        return 1.0
     if preset == "2x":
         return 2.0
     if preset == "4x":
@@ -41,7 +43,7 @@ def get_image_choices():
     vae_map = scan_image_vae_models()
     sr_list = list(sr_map.keys())
     vae_list = list(vae_map.keys())
-    def_sr = default_choice(sr_list, ("int8_convrot", "bf16", "kandinsky_image_sr"))
+    def_sr = default_choice(sr_list, ("int8_convrot", "2.7b", "bf16", "kandinsky_image_sr", "imagesr"))
     def_vae = default_choice(vae_list, ("ae.safetensors", "ae", "flux"))
     return sr_map, vae_map, sr_list, vae_list, def_sr, def_vae
 
@@ -230,7 +232,7 @@ def build_upscale_sizing_controls(elem_prefix: str, init_lang: str):
     scale_preset.change(
         fn=lambda p, cur: gr.update(
             visible=(p == "custom"),
-            value=(2.0 if p == "2x" else 4.0 if p == "4x" else cur),
+            value=(1.0 if p == "1x" else 2.0 if p == "2x" else 4.0 if p == "4x" else cur),
         ),
         inputs=[scale_preset, custom_scale],
         outputs=[custom_scale],

@@ -124,7 +124,7 @@ def sizing_mode_choices(lang: str) -> list[tuple[str, str]]:
 
 
 def scale_preset_choices(lang: str) -> list[tuple[str, str]]:
-    return [("2x", "2x"), ("4x", "4x"), (tr(lang, "preset_custom"), "custom")]
+    return [("1x", "1x"), ("2x", "2x"), ("4x", "4x"), (tr(lang, "preset_custom"), "custom")]
 
 
 def res_mode_choices(lang: str) -> list[tuple[str, str]]:

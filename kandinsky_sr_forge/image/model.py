@@ -85,10 +85,11 @@ class Modulation(nn.Module):
 
 
 class SelfAttention(nn.Module):
-    def __init__(self, num_channels: int, head_dim: int, operation_settings: dict):
+    def __init__(self, num_channels: int, head_dim: int, operation_settings: dict, inner_dim: int | None = None):
         super().__init__()
-        assert num_channels % head_dim == 0
-        self.num_heads = num_channels // head_dim
+        inner_dim = inner_dim or num_channels
+        assert inner_dim % head_dim == 0
+        self.num_heads = inner_dim // head_dim
         self.head_dim = head_dim
         self.num_chunks = 2
 
@@ -96,12 +97,12 @@ class SelfAttention(nn.Module):
         device = operation_settings.get("device")
         dtype = operation_settings.get("dtype")
 
-        self.to_query = operations.Linear(num_channels, num_channels, bias=True, device=device, dtype=dtype)
-        self.to_key = operations.Linear(num_channels, num_channels, bias=True, device=device, dtype=dtype)
-        self.to_value = operations.Linear(num_channels, num_channels, bias=True, device=device, dtype=dtype)
+        self.to_query = operations.Linear(num_channels, inner_dim, bias=True, device=device, dtype=dtype)
+        self.to_key = operations.Linear(num_channels, inner_dim, bias=True, device=device, dtype=dtype)
+        self.to_value = operations.Linear(num_channels, inner_dim, bias=True, device=device, dtype=dtype)
         self.query_norm = operations.RMSNorm(head_dim, device=device, dtype=dtype)
         self.key_norm = operations.RMSNorm(head_dim, device=device, dtype=dtype)
-        self.out_layer = operations.Linear(num_channels, num_channels, bias=True, device=device, dtype=dtype)
+        self.out_layer = operations.Linear(inner_dim, num_channels, bias=True, device=device, dtype=dtype)
 
     def _compute_qk(self, x: torch.Tensor, freqs: torch.Tensor, proj_fn: nn.Module, norm_fn: nn.Module) -> torch.Tensor:
         result = proj_fn(x).view(*x.shape[:-1], self.num_heads, -1)
@@ -156,15 +157,38 @@ class FeedForward(nn.Module):
 
 
 class Block(nn.Module):
-    def __init__(self, model_dim: int, time_dim: int, ff_dim: int, head_dim: int, num_timesteps: int, operation_settings: dict):
+    def __init__(
+        self,
+        model_dim: int,
+        time_dim: int,
+        ff_dim: int,
+        head_dim: int,
+        num_timesteps: int,
+        operation_settings: dict,
+        inner_dim: int | None = None,
+        baked_visual_modulation: bool = False,
+    ):
         super().__init__()
         operations = operation_settings["operations"]
         device = operation_settings.get("device")
         dtype = operation_settings.get("dtype")
 
-        self.visual_modulation = Modulation(time_dim, model_dim, 9, operation_settings=operation_settings)
+        if baked_visual_modulation:
+            self.visual_modulation = None
+            self.visual_modulation_table = nn.Parameter(
+                torch.empty(num_timesteps, 6 * model_dim, device=device, dtype=torch.float32),
+                requires_grad=False,
+            )
+        else:
+            self.visual_modulation = Modulation(time_dim, model_dim, 9, operation_settings=operation_settings)
+            self.visual_modulation_table = None
         self.self_attention_norm = operations.LayerNorm(model_dim, elementwise_affine=False, device=device, dtype=dtype)
-        self.self_attention = SelfAttention(model_dim, head_dim, operation_settings=operation_settings)
+        self.self_attention = SelfAttention(
+            model_dim,
+            head_dim,
+            operation_settings=operation_settings,
+            inner_dim=inner_dim,
+        )
         self.feed_forward_norm = operations.LayerNorm(model_dim, elementwise_affine=False, device=device, dtype=dtype)
         self.feed_forward = FeedForward(model_dim, ff_dim, operation_settings=operation_settings)
         self.xattn_bias_table = nn.Parameter(
@@ -173,9 +197,15 @@ class Block(nn.Module):
         )
 
     def forward(self, x: torch.Tensor, time_embed: torch.Tensor, freqs: torch.Tensor, t_index: int, fast: bool = False) -> torch.Tensor:
-        attn, _, ff = modulation(self.visual_modulation, time_embed, x.dtype).unsqueeze(1).chunk(3, dim=-1)
-        shift, scale, gate = attn.chunk(3, dim=-1)
-        ff_shift, ff_scale, ff_gate = ff.chunk(3, dim=-1)
+        if self.visual_modulation_table is not None:
+            mod = memory_management.cast_to(
+                self.visual_modulation_table[t_index], dtype=x.dtype, device=x.device
+            ).view(1, 1, -1)
+            shift, scale, gate, ff_shift, ff_scale, ff_gate = mod.chunk(6, dim=-1)
+        else:
+            attn, _, ff = modulation(self.visual_modulation, time_embed, x.dtype).unsqueeze(1).chunk(3, dim=-1)
+            shift, scale, gate = attn.chunk(3, dim=-1)
+            ff_shift, ff_scale, ff_gate = ff.chunk(3, dim=-1)
         bias = memory_management.cast_to(self.xattn_bias_table[t_index], dtype=torch.float32, device=x.device)
         if fast:
             out = self.self_attention.forward_fused(fused.adaln(x, shift, scale, x.dtype), freqs)
@@ -239,6 +269,8 @@ class KandinskyImageSR(nn.Module):
         num_visual_blocks: int = 50,
         axes_dims: tuple[int, int, int] = (32, 48, 48),
         num_timesteps: int = 19,
+        block_dims: list[tuple[int, int]] | None = None,
+        baked_visual_modulation: bool = False,
         device=None,
         dtype=None,
         operations=None,
@@ -255,10 +287,26 @@ class KandinskyImageSR(nn.Module):
             self.patch_size,
             operation_settings=operation_settings,
         )
+        if block_dims is None:
+            resolved_dims = [(model_dim, ff_dim) for _ in range(num_visual_blocks)]
+        else:
+            if len(block_dims) != num_visual_blocks:
+                raise ValueError(f"Expected {num_visual_blocks} block_dims entries, got {len(block_dims)}")
+            resolved_dims = block_dims
+
         self.visual_transformer_blocks = nn.ModuleList(
             [
-                Block(model_dim, time_dim, ff_dim, sum(axes_dims), num_timesteps, operation_settings)
-                for _ in range(num_visual_blocks)
+                Block(
+                    model_dim,
+                    time_dim,
+                    block_ff_dim,
+                    sum(axes_dims),
+                    num_timesteps,
+                    operation_settings,
+                    inner_dim=inner_dim,
+                    baked_visual_modulation=baked_visual_modulation,
+                )
+                for inner_dim, block_ff_dim in resolved_dims
             ]
         )
         self.out_layer = OutLayer(model_dim, time_dim, out_visual_dim, self.patch_size, operation_settings=operation_settings)

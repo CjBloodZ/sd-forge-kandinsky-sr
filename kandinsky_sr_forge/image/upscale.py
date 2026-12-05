@@ -19,6 +19,7 @@ from .loader import ImageSR
 from .vae import FluxVAEHandle
 
 CREATIVITY_TIMESTEPS: dict[int, tuple[float, ...]] = {
+    1: (0.005, 0.015, 0.025, 0.035, 0.05, 0.07, 0.086, 0.10, 0.118),
     2: (0.07, 0.086, 0.118, 0.134, 0.15, 0.18, 0.21, 0.27, 0.30),
     4: (0.17, 0.1885, 0.207, 0.2255, 0.244, 0.278, 0.312, 0.346, 0.38),
 }
@@ -82,11 +83,16 @@ def upscale_tensor_native(
     step_callback: Callable[[int, int], None] | None = None,
 ) -> torch.Tensor:
     """
-    Native single-pass Kandinsky ImageSR 2.0 (factor in {2, 4}).
+    Native single-pass Kandinsky ImageSR 2.0 (factor in {1, 2, 4}).
     image: [H, W, 3] float32 in [0, 1] on CPU -> [H * factor, W * factor, 3] float32 on CPU.
     """
-    if factor not in (2, 4):
-        raise ValueError(f"Native Kandinsky ImageSR factor must be 2 or 4, got {factor}")
+    if factor not in (1, 2, 4):
+        raise ValueError(f"Native Kandinsky ImageSR factor must be 1, 2, or 4, got {factor}")
+    if factor == 1 and not model.supports_x1:
+        raise ValueError(
+            "Selected Kandinsky ImageSR checkpoint does not have baked 1x timesteps "
+            "(1x enhancement requires Prune-2.7B or the 28 Nov 2026 release)."
+        )
     creativity = max(0, min(8, int(creativity)))
     timestep = CREATIVITY_TIMESTEPS[factor][creativity]
 
@@ -224,14 +230,17 @@ def compute_target_dimensions(
     return max(1, int(round(in_w * ratio))), max(1, int(round(in_h * ratio))), "none"
 
 
-def plan_sr_passes(eff_scale: float) -> list[int]:
+def plan_sr_passes(eff_scale: float, supports_x1: bool = False) -> list[int]:
     """
-    Chooses the minimal sequence of native Kandinsky ImageSR passes ({2, 4}) that covers `eff_scale`:
-      - <= 2.0  -> [2]   (even for 1.0x-1.99x, running 2x SR + Lanczos refines detail cleanly)
+    Chooses the minimal sequence of native Kandinsky ImageSR passes ({1, 2, 4}) that covers `eff_scale`:
+      - <= 1.0  -> [1] if model supports 1x, else [2] (+ Lanczos resize)
+      - <= 2.0  -> [2]
       - <= 4.0  -> [4]
       - <= 8.0  -> [4, 2]
       - > 8.0   -> [4, 4]
     """
+    if eff_scale <= 1.001 and supports_x1:
+        return [1]
     if eff_scale <= 2.001:
         return [2]
     if eff_scale <= 4.001:
@@ -307,7 +316,7 @@ def run_image_upscale(
     else:
         eff_scale = max(final_w / float(in_w), final_h / float(in_h))
 
-    passes = plan_sr_passes(eff_scale)
+    passes = plan_sr_passes(eff_scale, supports_x1=model.supports_x1)
     log.info(
         "Upscaling %dx%d -> %dx%d (passes=%s, creativity=%d, kernels=%s)",
         in_w,

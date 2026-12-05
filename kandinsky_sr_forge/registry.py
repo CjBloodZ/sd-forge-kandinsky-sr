@@ -225,7 +225,7 @@ def scan_image_vae_models() -> dict[str, str]:
             seen_paths.add(norm)
 
             low = os.path.basename(path).lower()
-            if any(excl in low for excl in ("kandinsky_image_sr", "kandinsky6_", "kvae", "latent_upscaler")):
+            if any(excl in low for excl in ("kandinsky_image_sr", "imagesr", "kandinsky6_", "kvae", "latent_upscaler")):
                 continue
 
             label = _format_label(path, search_roots)
