@@ -36,6 +36,7 @@ from kandinsky_sr_forge.ui_shared import (
     render_author_tag,
     resolve_model_paths,
     resolve_scale_factor,
+    vae_tile_choices,
 )
 
 
@@ -75,10 +76,28 @@ class KandinskySRScript(scripts.Script):
             with gr.Row():
                 tile_batch = gr.Slider(label=tr(init_lang, "tile_batch"), minimum=1, maximum=8, step=1, value=1)
                 tile_overlap = gr.Slider(label=tr(init_lang, "tile_overlap"), minimum=0.10, maximum=0.50, step=0.05, value=0.25)
+            with gr.Row():
+                color_tone_lock = gr.Slider(
+                    label=tr(init_lang, "color_tone_lock"),
+                    minimum=0,
+                    maximum=100,
+                    step=5,
+                    value=0,
+                    scale=2,
+                    elem_id=f"ksr_script_{sfx}_color_tone_lock",
+                )
+                vae_tile = gr.Radio(
+                    label=tr(init_lang, "vae_tile"),
+                    choices=vae_tile_choices(init_lang),
+                    value=0,
+                    scale=2,
+                    elem_id=f"ksr_script_{sfx}_vae_tile",
+                )
 
         render_author_tag()
 
-        def _on_script_lang(lang: str, cur_sm: str, cur_sp: str, cur_rm: str, cur_fm: str):
+        def _on_script_lang(is_en: bool, cur_sm: str, cur_sp: str, cur_rm: str, cur_fm: str, cur_vt: int):
+            lang = "en" if is_en else "ru"
             base_updates = ctrls["make_lang_updates"](lang, cur_sm, cur_sp, cur_rm, cur_fm)
             return [
                 gr.update(value=tr(lang, "script_header")),
@@ -90,6 +109,8 @@ class KandinskySRScript(scripts.Script):
                 gr.update(label=tr(lang, "save_before_sr")),
                 gr.update(label=tr(lang, "tile_batch")),
                 gr.update(label=tr(lang, "tile_overlap")),
+                gr.update(label=tr(lang, "color_tone_lock")),
+                gr.update(label=tr(lang, "vae_tile"), choices=vae_tile_choices(lang), value=cur_vt),
             ]
 
         lang_radio.change(
@@ -100,6 +121,7 @@ class KandinskySRScript(scripts.Script):
                 ctrls["scale_preset"],
                 ctrls["res_mode"],
                 ctrls["fit_mode"],
+                vae_tile,
             ],
             outputs=[
                 header_md,
@@ -111,6 +133,8 @@ class KandinskySRScript(scripts.Script):
                 save_original,
                 tile_batch,
                 tile_overlap,
+                color_tone_lock,
+                vae_tile,
             ],
             show_progress="hidden",
             queue=False,
@@ -136,12 +160,14 @@ class KandinskySRScript(scripts.Script):
             save_original,
             tile_batch,
             tile_overlap,
+            color_tone_lock,
+            vae_tile,
         ]
 
     def run(
         self,
         p,
-        lang: str,
+        lang_is_en: bool,
         dit_label: str,
         vae_label: str,
         sizing_mode: str,
@@ -160,7 +186,10 @@ class KandinskySRScript(scripts.Script):
         save_original: bool,
         tile_batch: int,
         tile_overlap: float,
+        color_tone_lock: float,
+        vae_tile: int,
     ):
+        lang = "en" if lang_is_en else "ru"
         is_txt2img = isinstance(p, StableDiffusionProcessingTxt2Img)
         processed_base: Processed | None = None
 
@@ -242,6 +271,9 @@ class KandinskySRScript(scripts.Script):
                     kernels=kernels,
                     tile_batch=int(tile_batch),
                     overlap_override=float(tile_overlap),
+                    vae_tile=int(vae_tile),
+                    color_lock=float(color_tone_lock),
+                    tone_lock=float(color_tone_lock),
                 )
 
                 p.extra_generation_params["Kandinsky SR Model"] = os.path.basename(dit_path)
@@ -249,6 +281,8 @@ class KandinskySRScript(scripts.Script):
                 p.extra_generation_params["Kandinsky SR Size"] = f"{meta['input_size']}->{meta['output_size']}"
                 p.extra_generation_params["Kandinsky SR Creativity"] = int(creativity)
                 p.extra_generation_params["Kandinsky SR Kernels"] = kernels
+                if color_tone_lock > 0:
+                    p.extra_generation_params["Kandinsky SR OkLab Lock"] = int(round(color_tone_lock))
 
                 seed_val = (
                     processed_base.all_seeds[idx]

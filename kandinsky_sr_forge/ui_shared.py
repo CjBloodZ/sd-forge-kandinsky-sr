@@ -10,7 +10,6 @@ from modules.ui_components import ToolButton
 
 from .i18n import (
     AUTHOR_HTML,
-    LANG_CHOICES,
     fit_mode_choices,
     load_saved_lang,
     res_mode_choices,
@@ -18,6 +17,7 @@ from .i18n import (
     scale_preset_choices,
     sizing_mode_choices,
     tr,
+    vae_tile_choices,
 )
 from .registry import (
     GLOBAL_CACHE,
@@ -43,7 +43,7 @@ def get_image_choices():
     vae_map = scan_image_vae_models()
     sr_list = list(sr_map.keys())
     vae_list = list(vae_map.keys())
-    def_sr = default_choice(sr_list, ("int8_convrot", "2.7b", "bf16", "kandinsky_image_sr", "imagesr"))
+    def_sr = default_choice(sr_list, ("int8_convrot", "2.7b", "flash", "bf16", "kandinsky_image_sr", "imagesr"))
     def_vae = default_choice(vae_list, ("ae.safetensors", "ae", "flux"))
     return sr_map, vae_map, sr_list, vae_list, def_sr, def_vae
 
@@ -75,15 +75,15 @@ def resolve_model_paths(dit_label: str, vae_label: str, lang: str = "ru") -> tup
     return dit_path, vae_path
 
 
-def build_lang_switcher(init_lang: str, elem_id: str) -> gr.Radio:
-    return gr.Radio(
-        choices=LANG_CHOICES,
-        value=init_lang,
-        show_label=False,
+def build_lang_switcher(init_lang: str, elem_id: str) -> gr.Checkbox:
+    return gr.Checkbox(
+        label="",
+        value=(init_lang == "en"),
         container=False,
+        scale=0,
+        min_width=76,
         elem_id=elem_id,
-        elem_classes=["ksr-lang-radio"],
-        scale=2,
+        elem_classes=["ksr-lang-toggle"],
     )
 
 
@@ -319,4 +319,5 @@ __all__ = [
     "resolve_model_paths",
     "resolve_scale_factor",
     "save_lang",
+    "vae_tile_choices",
 ]

@@ -12,14 +12,16 @@
 
 ### Parameters
 
-- **Model & VAE** — choose a Kandinsky ImageSR 2.0 model ([official 4.5B](https://huggingface.co/PedroMarinhoDev/Kandinsky-SR-ComfyUI/tree/main/diffusion_models/kandinsky-sr) or lightweight [Prune-2.7B](https://huggingface.co/lvladikov/Kandinsky-ImageSR-2.0-Prune-2.7B), `int8_convrot` / `bf16`) and FLUX.1 `ae.safetensors` VAE.
+- **Model & VAE** — choose a Kandinsky ImageSR 2.0 model ([official 4.5B](https://huggingface.co/PedroMarinhoDev/Kandinsky-SR-ComfyUI/tree/main/diffusion_models/kandinsky-sr), [Prune-2.7B](https://huggingface.co/lvladikov/Kandinsky-ImageSR-2.0-Prune-2.7B), or [Flash INT8](https://huggingface.co/kandinskylab/Kandinsky-ImageSR-2.0-Flash-INT8-ConvRot) / [Flash BF16](https://huggingface.co/kandinskylab/Kandinsky-ImageSR-2.0-Flash)) and FLUX.1 `ae.safetensors` VAE.
 - **Scale / Target Resolution** — upscale or enhance by **Scale** (`1x`, `2x`, `4x`, or custom `1.0x–8.0x`) or set a **Target Resolution** (*Shortest Edge*, *Longest Edge*, or *Width × Height*).
 - **Creativity (`0–8`)** — detail synthesis strength (`0` = closest to source, `4` = default, `8` = maximum fine detail).
 - **Kernels (`fast` / `exact`)** — `fast` uses fused CUDA/Triton kernels and FP16 VAE decode (~2× faster on RTX GPUs); `exact` runs reference BF16 math.
+- **Color & Tone Lock (OkLab, `0–100%`)** — optional edge-aware color and tone lock inside *Advanced Settings* without washing out new detail or creating edge halos.
+- **VAE Tile (`Auto / 1024 / 512 / 256`)** — tiled FLUX.1 VAE encode/decode in *Advanced Settings* to lower peak VRAM on 8–12 GB GPUs.
 
 ### Models & Installation
 
-1. Download an ImageSR model ([PedroMarinhoDev/Kandinsky-SR-ComfyUI](https://huggingface.co/PedroMarinhoDev/Kandinsky-SR-ComfyUI/tree/main/diffusion_models/kandinsky-sr) or [lvladikov/Kandinsky-ImageSR-2.0-Prune-2.7B](https://huggingface.co/lvladikov/Kandinsky-ImageSR-2.0-Prune-2.7B)) and `ae.safetensors` ([FLUX.1 VAE](https://huggingface.co/black-forest-labs/FLUX.1-schnell/blob/main/ae.safetensors)), and place them into:
+1. Download an ImageSR model ([PedroMarinhoDev/Kandinsky-SR-ComfyUI](https://huggingface.co/PedroMarinhoDev/Kandinsky-SR-ComfyUI/tree/main/diffusion_models/kandinsky-sr), [lvladikov/Kandinsky-ImageSR-2.0-Prune-2.7B](https://huggingface.co/lvladikov/Kandinsky-ImageSR-2.0-Prune-2.7B), or [kandinskylab/Kandinsky-ImageSR-2.0-Flash-INT8-ConvRot](https://huggingface.co/kandinskylab/Kandinsky-ImageSR-2.0-Flash-INT8-ConvRot)) and `ae.safetensors` ([FLUX.1 VAE](https://huggingface.co/black-forest-labs/FLUX.1-schnell/blob/main/ae.safetensors)), and place them into:
    ```text
    webui/models/kandinskysr/
    ```
@@ -34,14 +36,16 @@
 
 ### Параметры
 
-- **Модель и VAE** — выбор модели Kandinsky ImageSR 2.0 ([оригинал 4.5B](https://huggingface.co/PedroMarinhoDev/Kandinsky-SR-ComfyUI/tree/main/diffusion_models/kandinsky-sr) или облегчённая [Prune-2.7B](https://huggingface.co/lvladikov/Kandinsky-ImageSR-2.0-Prune-2.7B), `int8_convrot` / `bf16`) и `ae.safetensors`.
+- **Модель и VAE** — выбор модели Kandinsky ImageSR 2.0 ([оригинал 4.5B](https://huggingface.co/PedroMarinhoDev/Kandinsky-SR-ComfyUI/tree/main/diffusion_models/kandinsky-sr), [Prune-2.7B](https://huggingface.co/lvladikov/Kandinsky-ImageSR-2.0-Prune-2.7B) или [Flash INT8](https://huggingface.co/kandinskylab/Kandinsky-ImageSR-2.0-Flash-INT8-ConvRot) / [Flash BF16](https://huggingface.co/kandinskylab/Kandinsky-ImageSR-2.0-Flash)) и `ae.safetensors`.
 - **Кратность / Целевое разрешение** — апскейл или детализация по **Кратности** (`1x`, `2x`, `4x` или своя `1.0x–8.0x`) либо под **Целевое разрешение** (*Короткая сторона*, *Длинная сторона* или *Ширина × Высота*).
 - **Creativity (`0–8`)** — уровень достраивания микродеталей (`0` — максимально близко к исходнику, `4` — стандарт, `8` — максимум деталей).
 - **Kernels (`fast` / `exact`)** — `fast` включает быстрые Triton-ядра и FP16 декодер VAE (~в 2 раза быстрее на картах RTX); `exact` — эталонная точность BF16.
+- **Сохранение цвета и света (OkLab, `0–100%`)** — опциональная edge-aware привязка цвета и тона к исходнику в *Дополнительных настройках* без потери новых деталей и ореолов на границах.
+- **Тайл VAE (`Авто / 1024 / 512 / 256`)** — тайлинг FLUX.1 VAE в *Дополнительных настройках* для экономии VRAM на видеокартах 8–12 GB.
 
 ### Модели и установка
 
-1. Скачайте модель ImageSR ([PedroMarinhoDev/Kandinsky-SR-ComfyUI](https://huggingface.co/PedroMarinhoDev/Kandinsky-SR-ComfyUI/tree/main/diffusion_models/kandinsky-sr) или [lvladikov/Kandinsky-ImageSR-2.0-Prune-2.7B](https://huggingface.co/lvladikov/Kandinsky-ImageSR-2.0-Prune-2.7B)) и `ae.safetensors` ([FLUX.1 VAE](https://huggingface.co/black-forest-labs/FLUX.1-schnell/blob/main/ae.safetensors)), затем положите их в папку:
+1. Скачайте модель ImageSR ([PedroMarinhoDev/Kandinsky-SR-ComfyUI](https://huggingface.co/PedroMarinhoDev/Kandinsky-SR-ComfyUI/tree/main/diffusion_models/kandinsky-sr), [lvladikov/Kandinsky-ImageSR-2.0-Prune-2.7B](https://huggingface.co/lvladikov/Kandinsky-ImageSR-2.0-Prune-2.7B) или [kandinskylab/Kandinsky-ImageSR-2.0-Flash-INT8-ConvRot](https://huggingface.co/kandinskylab/Kandinsky-ImageSR-2.0-Flash-INT8-ConvRot)) и `ae.safetensors` ([FLUX.1 VAE](https://huggingface.co/black-forest-labs/FLUX.1-schnell/blob/main/ae.safetensors)), затем положите их в папку:
    ```text
    webui/models/kandinskysr/
    ```

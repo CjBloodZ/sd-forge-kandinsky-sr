@@ -15,8 +15,9 @@ from tqdm.auto import tqdm
 
 from ..kernels import fused
 from ..ops import check_interrupted, cuda_device_context, log, memory_management
+from .color import apply_oklab_lock
 from .loader import ImageSR
-from .vae import FluxVAEHandle
+from .vae import FluxVAEHandle, resolve_vae_tile_size
 
 CREATIVITY_TIMESTEPS: dict[int, tuple[float, ...]] = {
     1: (0.005, 0.015, 0.025, 0.035, 0.05, 0.07, 0.086, 0.10, 0.118),
@@ -70,6 +71,16 @@ def _fast_available(device_str: str) -> bool:
     return True
 
 
+def _flash_wavelet(sr: torch.Tensor, ref: torch.Tensor) -> torch.Tensor:
+    """Five-level undecimated binomial low-pass color match used internally by Kandinsky Flash."""
+    k1 = sr.new_tensor([0.25, 0.5, 0.25], dtype=torch.float32)
+    kernel = torch.outer(k1, k1)[None, None].repeat(3, 1, 1, 1)
+    delta = ref.float() - sr.float()
+    for r in (1, 2, 4, 8, 16):
+        delta = F.conv2d(F.pad(delta, (r, r, r, r), mode="replicate"), kernel, dilation=r, groups=3)
+    return (sr.float() + delta).clamp_(0.0, 1.0)
+
+
 @torch.inference_mode()
 def upscale_tensor_native(
     model: ImageSR,
@@ -80,6 +91,8 @@ def upscale_tensor_native(
     tile_batch: int = 1,
     kernels: str = "fast",
     overlap_override: float | None = None,
+    vae_tile: int = 0,
+    apply_flash_wavelet: bool = True,
     step_callback: Callable[[int, int], None] | None = None,
 ) -> torch.Tensor:
     """
@@ -91,7 +104,7 @@ def upscale_tensor_native(
     if factor == 1 and not model.supports_x1:
         raise ValueError(
             "Selected Kandinsky ImageSR checkpoint does not have baked 1x timesteps "
-            "(1x enhancement requires Prune-2.7B or the 28 Nov 2026 release)."
+            "(1x enhancement requires Prune-2.7B, Flash, or the 28 Nov 2026 release)."
         )
     creativity = max(0, min(8, int(creativity)))
     timestep = CREATIVITY_TIMESTEPS[factor][creativity]
@@ -102,6 +115,7 @@ def upscale_tensor_native(
     dit = patcher.model
     t_index = model.timestep_index(timestep)
     tile_size = model.tile_size
+    eff_vae_tile = resolve_vae_tile_size(vae_tile, device, max_tile_side=tile_size)
     scaling = model.scaling_factor
     overlap = float(overlap_override) if overlap_override is not None else model.overlap
     overlap = max(0.05, min(0.75, overlap))
@@ -109,6 +123,43 @@ def upscale_tensor_native(
     height, width = image.shape[:2]
     pixels = image.movedim(-1, 0).unsqueeze(0).float().clamp(0.0, 1.0).contiguous()
     lq_tile, tops, lefts = tile_grid(height, width, factor, tile_size, overlap)
+
+    # Dynamic single-tile path for Flash (matches reference run_flash, avoids padding small inputs to 1024px).
+    if model.is_flash and max(height, width) <= lq_tile:
+        vae_mem = vae.memory_used_decode((1, 16, eff_vae_tile // 8, eff_vae_tile // 8), vae.vae_dtype)
+        memory_management.load_models_gpu(
+            [patcher, vae.patcher],
+            memory_required=max(estimate_memory(1, tile_size), vae_mem),
+        )
+        check_interrupted()
+        ref = pixels.to(device)
+        if factor != 1:
+            ref = F.interpolate(
+                ref,
+                size=(height * factor, width * factor),
+                mode="bicubic",
+                align_corners=False,
+            ).clamp_(0.0, 1.0)
+        h_out, w_out = ref.shape[-2:]
+        pad_r = max(496 - w_out, (-w_out) % 16)
+        pad_b = max(496 - h_out, (-h_out) % 16)
+        padded = F.pad(ref, (0, pad_r, 0, pad_b), mode="replicate") if (pad_r or pad_b) else ref
+
+        lq = vae.encode_deterministic(padded, tile_size=eff_vae_tile).to(device) * scaling
+        with cuda_device_context(device):
+            prediction = dit(lq.to(dit.dtype), t_index, fast=fast).float()
+        corrected = lq - timestep * prediction
+
+        if fast:
+            decoded = vae.decode_fast(corrected / scaling, tile_size=eff_vae_tile).to(device)
+        else:
+            decoded = vae.decode_exact(corrected / scaling, tile_size=eff_vae_tile).to(device)
+        decoded = decoded[..., :h_out, :w_out]
+        out = _flash_wavelet(decoded, ref) if apply_flash_wavelet else decoded
+        if step_callback is not None:
+            step_callback(1, 1)
+        return out[0].movedim(0, -1).clamp(0.0, 1.0).cpu()
+
     pad_h, pad_w = max(0, lq_tile - height), max(0, lq_tile - width)
     if pad_h or pad_w:
         pixels = F.pad(pixels, (0, pad_w, 0, pad_h), mode="replicate")
@@ -118,7 +169,8 @@ def upscale_tensor_native(
     weights = torch.zeros(1, 1, out_h, out_w, device=device, dtype=torch.float32)
     cells = [(r, c) for r in range(len(tops)) for c in range(len(lefts))]
 
-    vae_decode_mem = vae.memory_used_decode((tile_batch, 16, tile_size // 8, tile_size // 8), vae.vae_dtype)
+    vae_mem_side = min(tile_size, eff_vae_tile)
+    vae_decode_mem = vae.memory_used_decode((tile_batch, 16, vae_mem_side // 8, vae_mem_side // 8), vae.vae_dtype)
     memory_management.load_models_gpu(
         [patcher, vae.patcher],
         memory_required=max(estimate_memory(tile_batch, tile_size), vae_decode_mem),
@@ -142,15 +194,17 @@ def upscale_tensor_native(
             ]
             tiles_cat = torch.cat(tiles, dim=0).clamp(0.0, 1.0)
 
-            lq = vae.encode_deterministic(tiles_cat).to(device) * scaling
+            lq = vae.encode_deterministic(tiles_cat, tile_size=eff_vae_tile).to(device) * scaling
             with cuda_device_context(device):
                 prediction = dit(lq.to(dit.dtype), t_index, fast=fast).float()
             corrected = lq - timestep * prediction
 
             if fast:
-                decoded = vae.decode_fast(corrected / scaling).to(device)
+                decoded = vae.decode_fast(corrected / scaling, tile_size=eff_vae_tile).to(device)
             else:
-                decoded = vae.decode_exact(corrected / scaling).to(device)
+                decoded = vae.decode_exact(corrected / scaling, tile_size=eff_vae_tile).to(device)
+            if model.is_flash and apply_flash_wavelet:
+                decoded = _flash_wavelet(decoded, tiles_cat.to(device))
 
             for i, (r, c) in enumerate(chunk):
                 w = window(
@@ -277,6 +331,9 @@ def run_image_upscale(
     kernels: str = "fast",
     tile_batch: int = 1,
     overlap_override: float | None = None,
+    vae_tile: int = 0,
+    color_lock: float = 0.0,
+    tone_lock: float = 0.0,
 ) -> tuple[Image.Image, dict[str, str | int | float]]:
     """
     End-to-end PIL image upscaler supporting:
@@ -340,6 +397,7 @@ def run_image_upscale(
         except Exception:
             pass
 
+    use_flash_wavelet = not (color_lock > 0 or tone_lock > 0)
     for pass_factor in passes:
         curr_tensor = upscale_tensor_native(
             model,
@@ -350,6 +408,8 @@ def run_image_upscale(
             tile_batch=tile_batch,
             kernels=kernels,
             overlap_override=overlap_override,
+            vae_tile=int(vae_tile),
+            apply_flash_wavelet=use_flash_wavelet,
             step_callback=_update_webui_progress,
         )
 
@@ -360,6 +420,16 @@ def run_image_upscale(
         out_pil = _center_crop_resize(out_pil, final_w, final_h)
     elif out_pil.size != (final_w, final_h):
         out_pil = out_pil.resize((final_w, final_h), Image.Resampling.LANCZOS)
+
+    if color_lock > 0 or tone_lock > 0:
+        out_pil = apply_oklab_lock(
+            rgb_img,
+            out_pil,
+            color_lock=float(color_lock),
+            tone_lock=float(tone_lock),
+            fit_action=fit_action,
+            device=model.patcher.load_device,
+        )
 
     if alpha_channel is not None:
         if fit_action == "crop":
@@ -378,6 +448,9 @@ def run_image_upscale(
         "passes": "x+".join(str(p) for p in passes) + "x",
         "creativity": creativity,
         "kernels": kernels,
+        "vae_tile": int(vae_tile),
+        "color_lock": int(round(color_lock)),
+        "tone_lock": int(round(tone_lock)),
         "elapsed_sec": round(elapsed, 2),
     }
     return out_pil, meta

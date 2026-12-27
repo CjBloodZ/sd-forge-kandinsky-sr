@@ -42,6 +42,69 @@ def sdpa_attention(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor) -> torch.T
     return out.transpose(1, 2).flatten(2)
 
 
+_NATTEN_STATE: dict[str, bool] = {}
+
+
+def _neighborhood_sdpa(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, window: int) -> torch.Tensor:
+    """Exact non-causal 2D neighborhood attention with shifted edge windows (no external deps)."""
+    b, h, w, heads, d = q.shape
+    out = torch.empty_like(q)
+
+    def _span(i: int, n: int):
+        end = min(i + 16, n)
+        starts = (torch.arange(i, end, device=q.device) - window // 2).clamp(0, n - window)
+        left = max(0, min(i - window // 2, n - window))
+        right = max(window, min(end + window // 2, n))
+        delta = torch.arange(left, right, device=q.device)[None, :] - starts[:, None]
+        return slice(i, end), slice(left, right), (delta >= 0) & (delta < window)
+
+    def _flat(t: torch.Tensor) -> torch.Tensor:
+        return t.flatten(1, 2).transpose(1, 2)
+
+    for i in range(0, h, 16):
+        rows, kr, mr = _span(i, h)
+        for j in range(0, w, 16):
+            cols, kc, mc = _span(j, w)
+            mask = (mr[:, None, :, None] & mc[None, :, None, :]).reshape(mr.size(0) * mc.size(0), -1)
+            y = scaled_dot_product_attention(
+                _flat(q[:, rows, cols]),
+                _flat(k[:, kr, kc]),
+                _flat(v[:, kr, kc]),
+                attn_mask=mask,
+                dropout_p=0.0,
+                is_causal=False,
+            )
+            out[:, rows, cols] = y.transpose(1, 2).reshape(b, mr.size(0), mc.size(0), heads, d)
+    return out
+
+
+def flash_neighborhood_attention(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, grid: tuple[int, int]) -> torch.Tensor:
+    """q, k, v: (B, H*W, heads, head_dim) -> (B, H*W, heads * head_dim) using 31x31 2D sliding window."""
+    h, w = grid
+    q2 = q.unflatten(1, (h, w))
+    k2 = k.unflatten(1, (h, w))
+    v2 = v.unflatten(1, (h, w))
+    window = min(31, h, w)
+    window -= 1 - window % 2
+
+    if q2.is_cuda and q2.dtype == torch.bfloat16 and window == 31 and _NATTEN_STATE.get("usable", True):
+        try:
+            from natten.functional import na2d
+
+            options = {}
+            if torch.cuda.get_device_capability(q2.device) == (8, 9):
+                options = {"backend": "cutlass-fna", "q_tile_shape": (16, 2), "kv_tile_shape": (16, 8)}
+            out = na2d(q2, k2, v2.contiguous(), kernel_size=(window, window), dilation=1, **options)
+            _NATTEN_STATE["usable"] = True
+            return out.flatten(1, 2).flatten(2)
+        except torch.cuda.OutOfMemoryError:
+            raise
+        except Exception:
+            _NATTEN_STATE["usable"] = False
+
+    return _neighborhood_sdpa(q2, k2, v2, window).flatten(1, 2).flatten(2)
+
+
 class VisualEmbeddings(nn.Module):
     def __init__(self, visual_dim: int, model_dim: int, patch_size: tuple[int, int, int], operation_settings: dict):
         super().__init__()
@@ -85,55 +148,110 @@ class Modulation(nn.Module):
 
 
 class SelfAttention(nn.Module):
-    def __init__(self, num_channels: int, head_dim: int, operation_settings: dict, inner_dim: int | None = None):
+    def __init__(
+        self,
+        num_channels: int,
+        head_dim: int,
+        operation_settings: dict,
+        inner_dim: int | None = None,
+        fused_qkv: bool = False,
+    ):
         super().__init__()
         inner_dim = inner_dim or num_channels
         assert inner_dim % head_dim == 0
         self.num_heads = inner_dim // head_dim
         self.head_dim = head_dim
         self.num_chunks = 2
+        self.fused_qkv = bool(fused_qkv)
 
         operations = operation_settings["operations"]
         device = operation_settings.get("device")
         dtype = operation_settings.get("dtype")
 
-        self.to_query = operations.Linear(num_channels, inner_dim, bias=True, device=device, dtype=dtype)
-        self.to_key = operations.Linear(num_channels, inner_dim, bias=True, device=device, dtype=dtype)
-        self.to_value = operations.Linear(num_channels, inner_dim, bias=True, device=device, dtype=dtype)
+        if self.fused_qkv:
+            self.qkv = operations.Linear(num_channels, 3 * inner_dim, bias=True, device=device, dtype=dtype)
+            self.to_query = None
+            self.to_key = None
+            self.to_value = None
+        else:
+            self.qkv = None
+            self.to_query = operations.Linear(num_channels, inner_dim, bias=True, device=device, dtype=dtype)
+            self.to_key = operations.Linear(num_channels, inner_dim, bias=True, device=device, dtype=dtype)
+            self.to_value = operations.Linear(num_channels, inner_dim, bias=True, device=device, dtype=dtype)
         self.query_norm = operations.RMSNorm(head_dim, device=device, dtype=dtype)
         self.key_norm = operations.RMSNorm(head_dim, device=device, dtype=dtype)
         self.out_layer = operations.Linear(inner_dim, num_channels, bias=True, device=device, dtype=dtype)
 
-    def _compute_qk(self, x: torch.Tensor, freqs: torch.Tensor, proj_fn: nn.Module, norm_fn: nn.Module) -> torch.Tensor:
-        result = proj_fn(x).view(*x.shape[:-1], self.num_heads, -1)
+    def _norm_and_rope(self, proj: torch.Tensor, freqs: torch.Tensor, norm_fn: nn.Module) -> torch.Tensor:
+        result = proj.view(*proj.shape[:-1], self.num_heads, -1)
         return rope(norm_fn(result.float()).type_as(result), freqs)
 
-    def _forward_exact(self, x: torch.Tensor, freqs: torch.Tensor) -> torch.Tensor:
-        if x.shape[1] > 8192:
-            def process_chunks(proj_fn, norm_fn):
-                x_chunks = torch.chunk(x, self.num_chunks, dim=1)
-                f_chunks = torch.chunk(freqs, self.num_chunks, dim=1)
-                return torch.cat([self._compute_qk(xc, fc, proj_fn, norm_fn) for xc, fc in zip(x_chunks, f_chunks)], dim=1)
+    def _compute_qk(self, x: torch.Tensor, freqs: torch.Tensor, proj_fn: nn.Module, norm_fn: nn.Module) -> torch.Tensor:
+        return self._norm_and_rope(proj_fn(x), freqs, norm_fn)
 
-            q = process_chunks(self.to_query, self.query_norm)
-            k = process_chunks(self.to_key, self.key_norm)
+    def _attend(self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, grid: tuple[int, int] | None, neighborhood_attn: bool) -> torch.Tensor:
+        if neighborhood_attn:
+            if grid is None:
+                raise ValueError("grid is required for Flash neighborhood attention.")
+            return flash_neighborhood_attention(q, k, v, grid)
+        return sdpa_attention(q, k, v)
+
+    def _forward_exact(
+        self,
+        x: torch.Tensor,
+        freqs: torch.Tensor,
+        grid: tuple[int, int] | None = None,
+        neighborhood_attn: bool = False,
+    ) -> torch.Tensor:
+        if self.fused_qkv:
+            q_raw, k_raw, v_raw = self.qkv(x).chunk(3, dim=-1)
+            q = self._norm_and_rope(q_raw, freqs, self.query_norm)
+            k = self._norm_and_rope(k_raw, freqs, self.key_norm)
+            v = v_raw.view(*x.shape[:-1], self.num_heads, -1)
         else:
-            q = self._compute_qk(x, freqs, self.to_query, self.query_norm)
-            k = self._compute_qk(x, freqs, self.to_key, self.key_norm)
-        v = self.to_value(x).view(*x.shape[:-1], self.num_heads, -1)
-        return self.out_layer(sdpa_attention(q, k, v))
+            if x.shape[1] > 8192:
+                def process_chunks(proj_fn, norm_fn):
+                    x_chunks = torch.chunk(x, self.num_chunks, dim=1)
+                    f_chunks = torch.chunk(freqs, self.num_chunks, dim=1)
+                    return torch.cat([self._compute_qk(xc, fc, proj_fn, norm_fn) for xc, fc in zip(x_chunks, f_chunks)], dim=1)
 
-    def forward_fused(self, x: torch.Tensor, freqs: torch.Tensor) -> torch.Tensor:
+                q = process_chunks(self.to_query, self.query_norm)
+                k = process_chunks(self.to_key, self.key_norm)
+            else:
+                q = self._compute_qk(x, freqs, self.to_query, self.query_norm)
+                k = self._compute_qk(x, freqs, self.to_key, self.key_norm)
+            v = self.to_value(x).view(*x.shape[:-1], self.num_heads, -1)
+        return self.out_layer(self._attend(q, k, v, grid, neighborhood_attn))
+
+    def forward_fused(
+        self,
+        x: torch.Tensor,
+        freqs: torch.Tensor,
+        grid: tuple[int, int] | None = None,
+        neighborhood_attn: bool = False,
+    ) -> torch.Tensor:
         heads = self.num_heads
         wq = memory_management.cast_to(self.query_norm.weight, dtype=torch.float32, device=x.device)
         wk = memory_management.cast_to(self.key_norm.weight, dtype=torch.float32, device=x.device)
-        q = fused.rms_rope(self.to_query(x).view(*x.shape[:-1], heads, -1), wq, freqs, RMS_EPS)
-        k = fused.rms_rope(self.to_key(x).view(*x.shape[:-1], heads, -1), wk, freqs, RMS_EPS)
-        v = self.to_value(x).view(*x.shape[:-1], heads, -1)
-        return self.out_layer(sdpa_attention(q, k, v))
+        if self.fused_qkv:
+            q_raw, k_raw, v_raw = self.qkv(x).chunk(3, dim=-1)
+        else:
+            q_raw = self.to_query(x)
+            k_raw = self.to_key(x)
+            v_raw = self.to_value(x)
+        q = fused.rms_rope(q_raw.view(*x.shape[:-1], heads, -1), wq, freqs, RMS_EPS)
+        k = fused.rms_rope(k_raw.view(*x.shape[:-1], heads, -1), wk, freqs, RMS_EPS)
+        v = v_raw.view(*x.shape[:-1], heads, -1)
+        return self.out_layer(self._attend(q, k, v, grid, neighborhood_attn))
 
-    def forward(self, x: torch.Tensor, freqs: torch.Tensor) -> torch.Tensor:
-        return self._forward_exact(x, freqs)
+    def forward(
+        self,
+        x: torch.Tensor,
+        freqs: torch.Tensor,
+        grid: tuple[int, int] | None = None,
+        neighborhood_attn: bool = False,
+    ) -> torch.Tensor:
+        return self._forward_exact(x, freqs, grid=grid, neighborhood_attn=neighborhood_attn)
 
 
 class FeedForward(nn.Module):
@@ -167,6 +285,7 @@ class Block(nn.Module):
         operation_settings: dict,
         inner_dim: int | None = None,
         baked_visual_modulation: bool = False,
+        fused_qkv: bool = False,
     ):
         super().__init__()
         operations = operation_settings["operations"]
@@ -188,6 +307,7 @@ class Block(nn.Module):
             head_dim,
             operation_settings=operation_settings,
             inner_dim=inner_dim,
+            fused_qkv=fused_qkv,
         )
         self.feed_forward_norm = operations.LayerNorm(model_dim, elementwise_affine=False, device=device, dtype=dtype)
         self.feed_forward = FeedForward(model_dim, ff_dim, operation_settings=operation_settings)
@@ -196,7 +316,16 @@ class Block(nn.Module):
             requires_grad=False,
         )
 
-    def forward(self, x: torch.Tensor, time_embed: torch.Tensor, freqs: torch.Tensor, t_index: int, fast: bool = False) -> torch.Tensor:
+    def forward(
+        self,
+        x: torch.Tensor,
+        time_embed: torch.Tensor,
+        freqs: torch.Tensor,
+        t_index: int,
+        fast: bool = False,
+        grid: tuple[int, int] | None = None,
+        neighborhood_attn: bool = False,
+    ) -> torch.Tensor:
         if self.visual_modulation_table is not None:
             mod = memory_management.cast_to(
                 self.visual_modulation_table[t_index], dtype=x.dtype, device=x.device
@@ -208,10 +337,20 @@ class Block(nn.Module):
             ff_shift, ff_scale, ff_gate = ff.chunk(3, dim=-1)
         bias = memory_management.cast_to(self.xattn_bias_table[t_index], dtype=torch.float32, device=x.device)
         if fast:
-            out = self.self_attention.forward_fused(fused.adaln(x, shift, scale, x.dtype), freqs)
+            out = self.self_attention.forward_fused(
+                fused.adaln(x, shift, scale, x.dtype),
+                freqs,
+                grid=grid,
+                neighborhood_attn=neighborhood_attn,
+            )
             x, out = fused.residual_adaln(x, gate, out, ff_shift, ff_scale, x.dtype, bias=bias)
             return gated_sum(x, self.feed_forward(out), ff_gate)
-        out = self.self_attention(modulated_norm(self.self_attention_norm, x, shift, scale), freqs)
+        out = self.self_attention(
+            modulated_norm(self.self_attention_norm, x, shift, scale),
+            freqs,
+            grid=grid,
+            neighborhood_attn=neighborhood_attn,
+        )
         x = gated_sum(x, out, gate)
         x = (x.float() + bias).type_as(x)
         out = self.feed_forward(modulated_norm(self.feed_forward_norm, x, ff_shift, ff_scale))
@@ -271,6 +410,9 @@ class KandinskyImageSR(nn.Module):
         num_timesteps: int = 19,
         block_dims: list[tuple[int, int]] | None = None,
         baked_visual_modulation: bool = False,
+        fused_qkv: bool = False,
+        is_flash: bool = False,
+        bridge_block_index: int = 35,
         device=None,
         dtype=None,
         operations=None,
@@ -280,6 +422,8 @@ class KandinskyImageSR(nn.Module):
         self.patch_size = tuple(patch_size)
         self.axes_dims = tuple(axes_dims)
         self.dtype = dtype
+        self.is_flash = bool(is_flash)
+        self.bridge_block_index = int(bridge_block_index)
 
         self.visual_embeddings = VisualEmbeddings(
             math.prod(patch_size) * in_visual_dim,
@@ -305,10 +449,20 @@ class KandinskyImageSR(nn.Module):
                     operation_settings,
                     inner_dim=inner_dim,
                     baked_visual_modulation=baked_visual_modulation,
+                    fused_qkv=fused_qkv,
                 )
                 for inner_dim, block_ff_dim in resolved_dims
             ]
         )
+        if self.is_flash:
+            self.bridge = operations.Linear(model_dim, model_dim, bias=False, device=device, dtype=dtype)
+            self.bridge_bias = nn.Parameter(
+                torch.empty(model_dim, device=device, dtype=torch.float32),
+                requires_grad=False,
+            )
+        else:
+            self.bridge = None
+            self.bridge_bias = None
         self.out_layer = OutLayer(model_dim, time_dim, out_visual_dim, self.patch_size, operation_settings=operation_settings)
         self.time_embed_table = nn.Parameter(
             torch.empty(num_timesteps, time_dim, device=device, dtype=torch.float32),
@@ -322,6 +476,17 @@ class KandinskyImageSR(nn.Module):
         freqs = rope_freqs(self.axes_dims, grid, x.device)
         x = self.visual_embeddings(x.unsqueeze(2)).flatten(1, 3)
 
-        for block in self.visual_transformer_blocks:
-            x = block(x, time_embed, freqs, t_index, fast=fast)
+        for i, block in enumerate(self.visual_transformer_blocks):
+            if self.bridge is not None and i == self.bridge_block_index:
+                b_bias = memory_management.cast_to(self.bridge_bias, dtype=torch.float32, device=x.device)
+                x = (x.float() + self.bridge(x).float() + b_bias).type_as(x)
+            x = block(
+                x,
+                time_embed,
+                freqs,
+                t_index,
+                fast=fast,
+                grid=grid,
+                neighborhood_attn=self.is_flash,
+            )
         return self.out_layer(x, time_embed, grid)

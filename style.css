@@ -1,8 +1,13 @@
 /* Kandinsky SR Extension Styles for SD WebUI Forge / Forge Neo */
 
 .ksr-top-row {
+    display: flex !important;
+    flex-direction: row !important;
     align-items: center !important;
     justify-content: space-between !important;
+    gap: 12px !important;
+    min-height: 36px !important;
+    flex-wrap: nowrap !important;
     margin-bottom: 4px !important;
 }
 
@@ -11,16 +16,108 @@
     margin: 0 !important;
 }
 
-.ksr-lang-radio {
+/* Pill RUS / ENG language toggle (matching Film Lab & Merge Lab) */
+.ksr-lang-toggle {
+    flex: 0 0 auto !important;
+    width: auto !important;
+    min-width: 0 !important;
+    margin-left: auto !important;
     border: none !important;
     background: transparent !important;
     padding: 0 !important;
     box-shadow: none !important;
+    display: inline-flex !important;
+    align-items: center !important;
+    justify-content: flex-end !important;
 }
 
-.ksr-lang-radio .wrap {
-    justify-content: flex-end !important;
-    gap: 6px !important;
+.ksr-lang-toggle label {
+    display: inline-flex !important;
+    align-items: center !important;
+    cursor: pointer !important;
+    margin: 0 !important;
+    padding: 2px !important;
+    line-height: 1 !important;
+    user-select: none !important;
+}
+
+.ksr-lang-toggle label > span {
+    display: none !important;
+}
+
+.ksr-lang-toggle input[type="checkbox"],
+.ksr-lang-toggle input[type="checkbox"]:checked,
+.ksr-lang-toggle input[type="checkbox"]:hover,
+.ksr-lang-toggle input[type="checkbox"]:checked:hover,
+.ksr-lang-toggle input[type="checkbox"]:focus,
+.ksr-lang-toggle input[type="checkbox"]:checked:focus {
+    -webkit-appearance: none !important;
+    -moz-appearance: none !important;
+    appearance: none !important;
+    width: 72px !important;
+    height: 32px !important;
+    min-width: 72px !important;
+    min-height: 32px !important;
+    border-radius: 20px !important;
+    border: 2px solid #182b47 !important;
+    outline: none !important;
+    cursor: pointer !important;
+    position: relative !important;
+    margin: 0 !important;
+    display: inline-block !important;
+    vertical-align: middle !important;
+    box-sizing: border-box !important;
+    background: linear-gradient(180deg, #2b4d82 0%, #1d365c 100%) !important;
+    box-shadow: inset 0 2px 4px rgba(0, 0, 0, 0.45), 0 1px 3px rgba(0, 0, 0, 0.3) !important;
+    transition: filter 0.2s ease, box-shadow 0.28s ease !important;
+}
+
+.ksr-lang-toggle input[type="checkbox"]::before {
+    content: "RUS" !important;
+    position: absolute !important;
+    right: 9px !important;
+    left: auto !important;
+    top: 50% !important;
+    transform: translateY(-50%) !important;
+    font-size: 11px !important;
+    font-weight: 800 !important;
+    font-family: system-ui, -apple-system, sans-serif !important;
+    color: #ffffff !important;
+    letter-spacing: 0.5px !important;
+    text-shadow: 0 1px 2px rgba(0, 0, 0, 0.75) !important;
+    pointer-events: none !important;
+    line-height: 1 !important;
+}
+
+.ksr-lang-toggle input[type="checkbox"]::after {
+    content: "" !important;
+    position: absolute !important;
+    left: 3px !important;
+    top: 2px !important;
+    width: 24px !important;
+    height: 24px !important;
+    border-radius: 50% !important;
+    background: radial-gradient(circle at 35% 35%, #ffffff 0%, #eceff1 60%, #b0bec5 100%) !important;
+    box-shadow: 0 2px 5px rgba(0, 0, 0, 0.45), inset 0 1px 1px #ffffff !important;
+    border: 1px solid rgba(0, 0, 0, 0.15) !important;
+    transition: transform 0.28s cubic-bezier(0.4, 0, 0.2, 1) !important;
+    transform: translateX(0) !important;
+    pointer-events: none !important;
+}
+
+.ksr-lang-toggle input[type="checkbox"]:checked::before {
+    content: "ENG" !important;
+    left: 9px !important;
+    right: auto !important;
+    transform: translateY(-50%) !important;
+}
+
+.ksr-lang-toggle input[type="checkbox"]:checked::after {
+    transform: translateX(38px) !important;
+}
+
+.ksr-lang-toggle input[type="checkbox"]:hover {
+    filter: brightness(1.08) !important;
 }
 
 /* Subtle 'by Cj' author watermark (matching Size-n-Side) */

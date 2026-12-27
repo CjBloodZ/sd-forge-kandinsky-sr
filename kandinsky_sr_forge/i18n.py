@@ -42,6 +42,9 @@ STRINGS: dict[str, dict[str, str]] = {
         "fit_stretch": "Растянуть",
         "creativity": "Детализация / Creativity (0 = точность, 4 = стандарт, 8 = максимум деталей)",
         "kernels": "Режим ядер (Kernels)",
+        "color_tone_lock": "Сохранение цвета и света (OkLab, %)",
+        "vae_tile": "Тайл VAE (VRAM)",
+        "vae_tile_auto": "Авто",
         "unload_ckpt": "Выгружать чекпоинт перед апскейлом",
         "save_before_sr": "Сохранять также картинку до апскейла",
         "unload_after": "Выгружать апскейлер после работы",
@@ -78,6 +81,9 @@ STRINGS: dict[str, dict[str, str]] = {
         "fit_stretch": "Stretch",
         "creativity": "Creativity / Detail (0 = faithful, 4 = default, 8 = max detail)",
         "kernels": "Kernels",
+        "color_tone_lock": "Color & Tone Lock (OkLab, %)",
+        "vae_tile": "VAE Tile (VRAM)",
+        "vae_tile_auto": "Auto",
         "unload_ckpt": "Unload checkpoint before upscale",
         "save_before_sr": "Also save base image before upscale",
         "unload_after": "Unload upscaler after run",
@@ -140,4 +146,13 @@ def fit_mode_choices(lang: str) -> list[tuple[str, str]]:
         (tr(lang, "fit_prop"), "fit"),
         (tr(lang, "fit_crop"), "crop"),
         (tr(lang, "fit_stretch"), "stretch"),
+    ]
+
+
+def vae_tile_choices(lang: str) -> list[tuple[str, int]]:
+    return [
+        (tr(lang, "vae_tile_auto"), 0),
+        ("1024", 1024),
+        ("512", 512),
+        ("256", 256),
     ]
