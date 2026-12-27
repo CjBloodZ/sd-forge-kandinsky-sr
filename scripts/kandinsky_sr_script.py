@@ -40,6 +40,72 @@ from kandinsky_sr_forge.ui_shared import (
 )
 
 
+def _save_ksr_image(out_pil: Image.Image, p, seed_val, prompt_val, infotext: str) -> None:
+    """Saves output via Forge's save_image while preventing static `-ksr` overwrites."""
+    ext = shared.opts.samples_format
+    save_images_add_number = bool(getattr(shared.opts, "save_images_add_number", True))
+
+    if save_images_add_number:
+        images.save_image(
+            out_pil,
+            p.outpath_samples,
+            "",
+            seed_val,
+            prompt_val,
+            ext,
+            info=infotext,
+            p=p,
+            suffix="-ksr",
+        )
+        return
+
+    namegen = images.FilenameGenerator(p, seed_val, prompt_val, out_pil, basename="")
+    save_dir = p.outpath_samples
+    if getattr(shared.opts, "save_to_dirs", False):
+        dir_pattern = getattr(shared.opts, "directories_filename_pattern", None) or "[prompt_words]"
+        dirname = namegen.apply(dir_pattern).lstrip(" ").rstrip("\\ /")
+        save_dir = os.path.join(save_dir, dirname)
+
+    pattern = None
+    if hasattr(p, "override_settings") and p.override_settings:
+        pattern = p.override_settings.get("samples_filename_pattern")
+    if pattern is None:
+        pattern = getattr(shared.opts, "samples_filename_pattern", None) or (
+            "[seed]" if getattr(shared.opts, "save_to_dirs", False) else "[seed]-[prompt_spaces]"
+        )
+
+    base_name = namegen.apply(pattern).strip() if seed_val is not None else ""
+    forced_filename = None
+
+    if not base_name:
+        seq = images.get_next_sequence_number(save_dir, "ksr") if os.path.isdir(save_dir) else 0
+        candidate = f"ksr-{seq:05d}"
+        while os.path.exists(os.path.join(save_dir, f"{candidate}.{ext}")):
+            seq += 1
+            candidate = f"ksr-{seq:05d}"
+        forced_filename = candidate
+    else:
+        default_stem = f"{base_name}-ksr"
+        if os.path.exists(os.path.join(save_dir, f"{default_stem}.{ext}")):
+            idx = 2
+            while os.path.exists(os.path.join(save_dir, f"{default_stem}-{idx}.{ext}")):
+                idx += 1
+            forced_filename = f"{default_stem}-{idx}"
+
+    images.save_image(
+        out_pil,
+        p.outpath_samples,
+        "",
+        seed_val,
+        prompt_val,
+        ext,
+        info=infotext,
+        p=p,
+        forced_filename=forced_filename,
+        suffix="" if forced_filename else "-ksr",
+    )
+
+
 class KandinskySRScript(scripts.Script):
     def title(self):
         return "Kandinsky SR Native Upscaler"
@@ -314,17 +380,7 @@ class KandinskySRScript(scripts.Script):
                 except Exception:
                     infotext = ""
 
-                images.save_image(
-                    out_pil,
-                    p.outpath_samples,
-                    "",
-                    seed_val,
-                    prompt_val,
-                    shared.opts.samples_format,
-                    info=infotext,
-                    p=p,
-                    suffix="-ksr",
-                )
+                _save_ksr_image(out_pil, p, seed_val, prompt_val, infotext)
                 upscaled_images.append(out_pil)
                 infotexts.append(infotext)
 
